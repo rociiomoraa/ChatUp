@@ -29,6 +29,9 @@ public class ClienteChatUp extends Application {
     private VBox areaChat;
     private TextField campoMensaje;
 
+    private Stage stagePrincipal;
+    private Label nombreUsuarioHeader;
+
     private Socket socket;
     private BufferedReader entrada;
     private PrintWriter salida;
@@ -41,6 +44,7 @@ public class ClienteChatUp extends Application {
 
     @Override
     public void start(Stage stage) {
+        this.stagePrincipal = stage;
 
         nombre = pedirNombre(stage);
         if (nombre == null) {
@@ -74,13 +78,13 @@ public class ClienteChatUp extends Application {
         HBox tituloConLogo = new HBox(10, logo, titulo);
         tituloConLogo.setAlignment(Pos.CENTER_LEFT);
 
-
         StackPane avatarHeader = crearAvatar(nombre, 14);
-        Label nombreUsuario = new Label(nombre);
-        nombreUsuario.setFont(Font.font("Segoe UI", 14));
-        nombreUsuario.setStyle("-fx-font-weight: bold;");
 
-        HBox headerDerecha = new HBox(8, avatarHeader, nombreUsuario);
+        nombreUsuarioHeader = new Label(nombre);
+        nombreUsuarioHeader.setFont(Font.font("Segoe UI", 14));
+        nombreUsuarioHeader.setStyle("-fx-font-weight: bold;");
+
+        HBox headerDerecha = new HBox(8, avatarHeader, nombreUsuarioHeader);
         headerDerecha.setAlignment(Pos.CENTER_RIGHT);
 
         Region spacer = new Region();
@@ -174,7 +178,6 @@ public class ClienteChatUp extends Application {
                     -fx-padding: 0 14;
                 """);
 
-
         Button btnEnviar = new Button("Enviar");
         btnEnviar.setPrefHeight(42);
         btnEnviar.setStyle("""
@@ -194,7 +197,7 @@ public class ClienteChatUp extends Application {
 
         btnEnviar.setOnAction(e -> enviarMensaje());
         campoMensaje.setOnAction(e -> enviarMensaje());
-        btnSalir.setOnAction(e -> salir());
+        btnSalir.setOnAction(e -> volverAPedirNombre());
 
         HBox barraEscritura = new HBox(10, campoMensaje, btnEnviar, btnSalir);
         barraEscritura.setPadding(new Insets(14));
@@ -487,11 +490,18 @@ public class ClienteChatUp extends Application {
         if (salida == null) return;
 
         String texto = campoMensaje.getText().trim();
+
+        if (texto.equals("*****")) {
+            volverAPedirNombre();
+            return;
+        }
+
         if (!texto.isEmpty()) {
             salida.println(texto);
             campoMensaje.clear();
         }
     }
+
 
     private void escucharServidor() {
         if (entrada == null) return;
@@ -569,9 +579,39 @@ public class ClienteChatUp extends Application {
         areaChat.getChildren().add(box);
     }
 
-    private void salir() {
-        if (salida != null) salida.println("*****");
-        Platform.exit();
+    private void volverAPedirNombre() {
+
+        try {
+            if (salida != null) salida.println("*****");
+            if (socket != null) socket.close();
+        } catch (IOException ignored) {}
+
+        Platform.runLater(() -> {
+
+            stagePrincipal.hide();
+
+            String nuevoNombre = pedirNombre(stagePrincipal);
+
+            if (nuevoNombre == null) {
+                Platform.exit();
+                return;
+            }
+
+            nombre = nuevoNombre;
+
+            nombreUsuarioHeader.setText(nombre);
+            stagePrincipal.setTitle("ChatUp — " + nombre);
+
+
+            areaChat.getChildren().clear();
+            panelUsuarios.getChildren().removeIf(n -> n.getId() != null);
+            coloresUsuarios.clear();
+
+            campoMensaje.clear();
+
+            conectar();
+            stagePrincipal.show();
+        });
     }
 
     public static void main(String[] args) {
