@@ -1,0 +1,54 @@
+=== ChatUp — Log del servidor ===
+Exportado: 2026-05-14T18:18:27.225726400
+Puerto: 5000 | Máx. clientes: 4
+=================================
+[17:34:47] ℹ️  Servidor listo. Pulsa 'Iniciar' para comenzar.
+[17:34:50] ℹ️  Iniciando en puerto 5000...
+[17:34:50] ✅ Escuchando en 0.0.0.0:5000 | Canal: #general
+[17:35:16] ℹ️  Nueva conexión desde 127.0.0.1
+[17:35:16] ✅ Conectado: rocio | rol: moderador | IP: 127.0.0.1
+[17:35:16] ℹ️  En línea: 1/4
+[17:35:31] ℹ️  [#general] rocio: [http]://[bloqueado] kof
+[17:36:16] ✅ Log exportado a: log_servidor_20260514_173616.txt
+[17:36:17] ✅ Log exportado a: log_servidor_20260514_173617.txt
+[17:51:50] ℹ️  Salida voluntaria: rocio
+[17:51:50] ℹ️  Desconectado: rocio | En línea: 0/4
+[17:51:57] ℹ️  Nueva conexión desde 127.0.0.1
+[17:51:57] ⚠️  Password incorrecta: rocio
+[18:01:41] ℹ️  Nueva conexión desde 127.0.0.1
+[18:01:41] ✅ Conectado: rocio | rol: moderador | IP: 127.0.0.1
+[18:01:41] ℹ️  En línea: 1/4
+[18:02:10] ℹ️  [#general] rocio: [http]://[bloqueado]google.es
+[18:05:22] ℹ️  Nueva conexión desde 127.0.0.1
+[18:05:22] ✅ Conectado: marcos | rol: ordinario | IP: 127.0.0.1
+[18:05:22] ℹ️  En línea: 2/4
+[18:05:24] ℹ️  [#general] marcos: holaa
+[18:05:26] ℹ️  [#general] marcos: hollaaa
+[18:05:27] ℹ️  [#general] marcos: jldkjlkdv
+[18:05:54] ⚠️  rocio baneó a marcos de #general
+[18:08:00] ℹ️  Salida voluntaria: marcos
+[18:08:00] ℹ️  Desconectado: marcos | En línea: 1/4
+[18:08:16] ℹ️  Nueva conexión desde 127.0.0.1
+[18:08:16] ✅ Conectado: lucia | rol: ordinario | IP: 127.0.0.1
+[18:08:16] ℹ️  En línea: 2/4
+[18:08:25] ℹ️  [#general] Pizarra: lucia subió Enunciado FSE Activ4Evaluable UD5 Tecnicas Program Segura PSPRO 2DAM 7Mayo2026 v1.1.docx [PZ1]
+[18:08:36] ⚠️  rocio eliminó archivo PZ1 de pizarra #general
+[18:08:55] ℹ️  [#general] Pizarra: lucia subió Enunciado FSE Activ4Evaluable UD5 Tecnicas Program Segura PSPRO 2DAM 7Mayo2026 v1.1.docx [PZ2]
+[18:11:12] ℹ️  Desconectado: rocio | En línea: 1/4
+[18:11:14] ℹ️  Desconectado: lucia | En línea: 0/4
+[18:11:35] ℹ️  Nueva conexión desde 127.0.0.1
+[18:11:35] ✅ Conectado: lucia | rol: ordinario | IP: 127.0.0.1
+[18:11:35] ℹ️  En línea: 1/4
+[18:11:43] ℹ️  [#general] Pizarra: lucia subió Enunciado FSE Activ4Evaluable UD5 Tecnicas Program Segura PSPRO 2DAM 7Mayo2026 v1.1.docx [PZ3]
+[18:12:30] ℹ️  Desconectado: lucia | En línea: 0/4
+[18:12:42] ℹ️  Nueva conexión desde 127.0.0.1
+[18:12:42] ✅ Conectado: lucia | rol: ordinario | IP: 127.0.0.1
+[18:12:42] ℹ️  En línea: 1/4
+[18:12:49] ℹ️  [#general] Pizarra: lucia subió Enunciado FSE Activ4Evaluable UD5 Tecnicas Program Segura PSPRO 2DAM 7Mayo2026 v1.1.docx [PZ4]
+[18:13:10] ℹ️  [#general] Pizarra: lucia subió PreguntasEntrevist_FranciscoSanchez.pdf [PZ5]
+[18:13:24] ℹ️  Desconectado: lucia | En línea: 0/4
+[18:13:35] ℹ️  Nueva conexión desde 127.0.0.1
+[18:13:35] ✅ Conectado: lucia | rol: ordinario | IP: 127.0.0.1
+[18:13:35] ℹ️  En línea: 1/4
+[18:13:44] ℹ️  [#general] Pizarra: lucia subió Curriculum (2).pdf [PZ6]
+

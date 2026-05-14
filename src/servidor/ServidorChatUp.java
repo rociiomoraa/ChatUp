@@ -269,10 +269,21 @@ public class ServidorChatUp extends Application {
                 """);
         btnLimpiar.setOnAction(e -> areaLog.clear());
 
+        Button btnExportar = new Button("Exportar log");
+        btnExportar.setFont(Font.font("Segoe UI", 11));
+        btnExportar.setStyle("""
+        -fx-background-color: #2c3e50;
+        -fx-text-fill: white;
+        -fx-background-radius: 8;
+        -fx-cursor: hand;
+        -fx-padding: 4 12;
+        """);
+        btnExportar.setOnAction(e -> exportarLog());
+
         Region spacerLog = new Region();
         HBox.setHgrow(spacerLog, Priority.ALWAYS);
 
-        HBox filaLog = new HBox(8, lblLog, spacerLog, btnLimpiar);
+        HBox filaLog = new HBox(8, lblLog, spacerLog, btnExportar, btnLimpiar);
         filaLog.setAlignment(Pos.CENTER_LEFT);
         filaLog.setPadding(new Insets(14, 22, 8, 22));
 
@@ -514,6 +525,28 @@ public class ServidorChatUp extends Application {
                 lblValorCanales.setText(String.valueOf(infoh.getCanales().size()));
             }
         });
+
+    }
+
+    /**
+     * [Extra] Exporta el contenido del log a un fichero .txt con timestamp.
+     * Se activa al pulsar el botón "Exportar log".
+     */
+    private void exportarLog() {
+        String timestamp = java.time.LocalDateTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+        String nombreFichero = "log_servidor_" + timestamp + ".txt";
+        try (java.io.PrintWriter pw = new java.io.PrintWriter(
+                new java.io.FileWriter(nombreFichero))) {
+            pw.println("=== ChatUp — Log del servidor ===");
+            pw.println("Exportado: " + java.time.LocalDateTime.now());
+            pw.println("Puerto: " + PUERTO + " | Máx. clientes: " + MAX_CLIENTES);
+            pw.println("=================================");
+            pw.println(areaLog.getText());
+            log("OK", "Log exportado a: " + nombreFichero);
+        } catch (java.io.IOException e) {
+            log("ERROR", "Error exportando log: " + e.getMessage());
+        }
     }
 
     /**

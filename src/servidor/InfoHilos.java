@@ -1,295 +1,264 @@
 package servidor;
 
-import java.io.PrintWriter;
+import java.io.*;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.*;
 
 /**
- * ════════════════════════════════════════════════════════════════════
- *  InfoHilos — Estado compartido entre todos los hilos del servidor
- * ════════════════════════════════════════════════════════════════════
+ * InfoHilos — Clase compartida entre todos los hilos del servidor.
+ * Todos los métodos son synchronized (seguridad en concurrencia).
  *
- * Atributos requeridos por el enunciado:
- *  - int conexiones       → total histórico de conexiones
- *  - int actuales         → clientes conectados ahora mismo
- *  - int maximo           → límite máximo de clientes simultáneos
- *  - Socket tabla[]       → array de sockets (uno por cliente)
- *  - String mensajes      → acumulador de mensajes del chat
- *
- * Además gestiona:
- *  - Mapa nick → PrintWriter para broadcast eficiente
- *  - Canales y sus miembros
- *  - Historial de mensajes por canal
- *  - Mensajes privados punto a punto
+ * UD5 completo:
+ *  [A1-A3] Login nick+password, SHA-256, fichero usuarios.txt
+ *  [A5]    Roles ordinario / moderador
+ *  [A6]    Pizarra común por canal (archivos compartidos)
+ *  [A7]    Delegación temporal de permisos de moderador
+ *  [A8]    Cifrado AES-256 de mensajes privados y archivos DM
+ *  [A9]    Borrar mensaje/archivo propio ya enviado
+ *  [Extra] Anti fuerza bruta: bloqueo por IP
  */
 public class InfoHilos {
 
-    // ── Atributos exigidos explícitamente por el enunciado ────────────────
-
-    /**
-     * Número máximo de clientes permitidos simultáneamente.
-     * Recibe el valor de numMaxConexiones del servidor.
-     */
-    private final int maximo;
-
-    /**
-     * Total histórico de conexiones desde que arrancó el servidor.
-     * Se incrementa en 1 cada vez que un cliente se conecta.
-     * Se usa también como índice para rellenar tabla[].
-     */
-    private int conexiones = 0;
-
-    /**
-     * Número de clientes conectados en este momento.
-     * Se incrementa al conectarse y se decrementa al desconectarse.
-     */
-    private int actuales = 0;
-
-    /**
-     * Array de sockets de los clientes conectados.
-     * Permite tener el control de todos los clientes para poder
-     * enviarles los mensajes del chat.
-     * Tamaño fijo = maximo (numMaxConexiones).
-     */
+    // ── UD3 ───────────────────────────────────────────────────────────────
+    private final int      maximo;
+    private       int      conexiones = 0;
+    private       int      actuales   = 0;
     private final Socket[] tabla;
+    private       String   mensajes   = "";
 
-    /**
-     * Acumulador de todos los mensajes del chat general.
-     * Cada nuevo mensaje se concatena aquí con un salto de línea.
-     * Equivale al atributo "String mensajes" del enunciado.
-     */
-    private String mensajes = "";
-
-    // ── Atributos adicionales para el protocolo avanzado ─────────────────
-
-    // nick → canal de escritura hacia ese cliente
-    private final Map<String, PrintWriter> clientes = new HashMap<>();
-
-    // canal → conjunto de nicks suscritos (orden de inserción)
-    private final Map<String, Set<String>> canales = new LinkedHashMap<>();
-
-    // canal → historial de mensajes (máximo 200 por canal)
+    // ── Clientes y canales ────────────────────────────────────────────────
+    private final Map<String, PrintWriter>  clientes         = new HashMap<>();
+    private final Map<String, Set<String>>  canales          = new LinkedHashMap<>();
     private final Map<String, List<String>> historialCanales = new HashMap<>();
+
+    // ── Seguridad ─────────────────────────────────────────────────────────
+    private final Map<String, String[]>    datosUsuarios     = new HashMap<>();
+    private final Map<String, String>      rolesConectados   = new HashMap<>();
+    private final Map<String, Set<String>> baneadosPorCanal  = new HashMap<>();
+    private final Map<String, String>      canalesSuspendidos= new HashMap<>();
+    private final Map<String, Integer>     intentosFallidos  = new HashMap<>();
+    private final Map<String, Long>        ipBloqueadas      = new HashMap<>();
+
+    public  static final int  MAX_INTENTOS  = 3;
+    private static final long BLOQUEO_MS    = 5 * 60 * 1000L;
+    private static final String FICHERO_USUARIOS = "src/servidor/usuarios.txt";
+
+    // ── [A6] Pizarra: canal -> lista de entradas ──────────────────────────
+    // Formato de cada entrada: "PIZARRA_ID:<id>|NICK:<nick>|NOMBRE:<nombre>|DATOS:<base64>"
+    private final Map<String, List<String>> pizarraPorCanal = new LinkedHashMap<>();
+    private long contadorPizarra = 0;
+
+    // ── [A7] Delegaciones temporales ─────────────────────────────────────
+    // nick delegado -> rol original antes de la delegación ("ordinario")
+    private final Map<String, String> delegacionesActivas = new HashMap<>();
+    private final ScheduledExecutorService planificador =
+            Executors.newScheduledThreadPool(2, r -> {
+                Thread t = new Thread(r, "timer-delegacion");
+                t.setDaemon(true);
+                return t;
+            });
+
+    // ── [A8] Cifrado AES de sesión ────────────────────────────────────────
+    private final CifradoAES cifrado = new CifradoAES();
+
+    // ── [A9] Índice de mensajes: msgId -> "tipo|canal_o_dm|nick|textoOriginal"
+    // tipo = "canal" o "dm"
+    private final Map<String, String> indiceMensajes = new LinkedHashMap<>();
+    private long contadorMsgId = 0;
 
     // ─────────────────────────────────────────────────────────────────────
 
-    /**
-     * Constructor requerido por el enunciado.
-     * Inicializa todos los atributos y crea el canal "general" por defecto.
-     *
-     * @param maximo Número máximo de clientes (numMaxConexiones)
-     */
     public InfoHilos(int maximo) {
-        this.maximo  = maximo;
-        this.tabla   = new Socket[maximo];   // array de sockets del enunciado
-        this.mensajes = "";                  // acumulador vacío al inicio
-
-        // Canal general siempre disponible desde el arranque
+        this.maximo = maximo;
+        this.tabla  = new Socket[maximo];
         canales.put("general", new LinkedHashSet<>());
         historialCanales.put("general", new ArrayList<>());
+        baneadosPorCanal.put("general", new HashSet<>());
+        pizarraPorCanal.put("general", new ArrayList<>());
+        cargarUsuarios();
     }
 
     // ════════════════════════════════════════════════════════════════════
-    //  Métodos requeridos por el enunciado
+    //  UD3 getters básicos
     // ════════════════════════════════════════════════════════════════════
 
-    /**
-     * Almacena el socket del cliente en la posición indicada del array tabla[].
-     * El índice es el valor actual de conexiones ANTES de incrementarlo.
-     * Llamado desde el servidor tras aceptar cada nueva conexión.
-     *
-     * @param socket  Socket del cliente recién conectado
-     * @param indice  Posición en tabla[] (= conexiones antes de ++)
-     */
-    public synchronized void anadirATabla(Socket socket, int indice) {
-        if (indice >= 0 && indice < tabla.length) {
-            tabla[indice] = socket;
+    public synchronized void    anadirATabla(Socket s, int i) { if (i>=0&&i<tabla.length) tabla[i]=s; }
+    public synchronized String  getMensajes()        { return mensajes;   }
+    public synchronized void    setMensajes(String m){ mensajes = m;      }
+    public synchronized int     getConexiones()      { return conexiones; }
+    public synchronized int     getActuales()        { return actuales;   }
+    public synchronized int     getMaximo()          { return maximo;     }
+    public synchronized boolean chatLleno()          { return clientes.size() >= maximo; }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  Carga del fichero de usuarios
+    // ════════════════════════════════════════════════════════════════════
+
+    private void cargarUsuarios() {
+        try {
+            Path path = Paths.get(FICHERO_USUARIOS);
+            if (!Files.exists(path)) {
+                System.err.println("Fichero no encontrado: " + FICHERO_USUARIOS);
+                return;
+            }
+            for (String linea : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+                linea = linea.trim();
+                if (linea.isEmpty() || linea.startsWith("#")) continue;
+                String[] p = linea.split(":");
+                if (p.length != 3) continue;
+                datosUsuarios.put(p[0].trim().toLowerCase(),
+                        new String[]{p[1].trim(), p[2].trim().toLowerCase()});
+            }
+            System.out.println("Usuarios cargados: " + datosUsuarios.size());
+        } catch (IOException e) {
+            System.err.println("Error leyendo usuarios: " + e.getMessage());
         }
     }
 
-    /**
-     * Devuelve el acumulador completo de mensajes del chat.
-     * Usado en HiloServidorChatUp para enviar el historial
-     * al cliente recién conectado (txt = infoh.getMensajes()).
-     */
-    public synchronized String getMensajes() {
-        return mensajes;
-    }
+    // ════════════════════════════════════════════════════════════════════
+    //  SHA-256
+    // ════════════════════════════════════════════════════════════════════
 
-    /**
-     * Reemplaza el acumulador de mensajes.
-     * Se llama con: infoh.setMensajes(infoh.getMensajes() + cadena + "\n")
-     *
-     * @param m Nuevo valor del acumulador
-     */
-    public synchronized void setMensajes(String m) {
-        mensajes = m;
-    }
-
-    /**
-     * Devuelve el número total histórico de conexiones.
-     * Usado como índice al llamar a anadirATabla().
-     */
-    public synchronized int getConexiones() {
-        return conexiones;
-    }
-
-    /**
-     * Devuelve el número de clientes actualmente conectados.
-     */
-    public synchronized int getActuales() {
-        return actuales;
-    }
-
-    /**
-     * Devuelve el límite máximo de clientes configurado.
-     */
-    public synchronized int getMaximo() {
-        return maximo;
+    public static String hashSHA256(String texto) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(texto.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : hash) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException("SHA-256 no disponible", e);
+        }
     }
 
     // ════════════════════════════════════════════════════════════════════
-    //  Control de capacidad
+    //  Autenticación
     // ════════════════════════════════════════════════════════════════════
 
-    /**
-     * Indica si el chat ha alcanzado el número máximo de clientes.
-     * El servidor consulta esto antes de aceptar cada nueva conexión.
-     *
-     * @return true si clientes.size() >= maximo
-     */
-    public synchronized boolean chatLleno() {
-        return clientes.size() >= maximo;
+    public enum ResultadoAuth {
+        OK, NICK_NO_EXISTE, PASSWORD_INCORRECTA, IP_BLOQUEADA, YA_CONECTADO
     }
+
+    public synchronized ResultadoAuth autenticar(String nick, String password, String ip) {
+        if (ipEstaBloqueda(ip))           return ResultadoAuth.IP_BLOQUEADA;
+        String[] datos = datosUsuarios.get(nick.toLowerCase());
+        if (datos == null)                { registrarIntentoFallido(ip); return ResultadoAuth.NICK_NO_EXISTE; }
+        if (clientes.containsKey(nick))   return ResultadoAuth.YA_CONECTADO;
+        if (!hashSHA256(password).equals(datos[0])) { registrarIntentoFallido(ip); return ResultadoAuth.PASSWORD_INCORRECTA; }
+        intentosFallidos.remove(ip);
+        return ResultadoAuth.OK;
+    }
+
+    private boolean ipEstaBloqueda(String ip) {
+        Long hasta = ipBloqueadas.get(ip);
+        if (hasta == null) return false;
+        if (System.currentTimeMillis() > hasta) { ipBloqueadas.remove(ip); intentosFallidos.remove(ip); return false; }
+        return true;
+    }
+
+    private void registrarIntentoFallido(String ip) {
+        int intentos = intentosFallidos.getOrDefault(ip, 0) + 1;
+        intentosFallidos.put(ip, intentos);
+        if (intentos >= MAX_INTENTOS) {
+            ipBloqueadas.put(ip, System.currentTimeMillis() + BLOQUEO_MS);
+            System.out.println("IP bloqueada: " + ip);
+        }
+    }
+
+    public synchronized int    getIntentosFallidos(String ip) { return intentosFallidos.getOrDefault(ip, 0); }
+    public synchronized String getRolFichero(String nick)     { String[] d = datosUsuarios.get(nick.toLowerCase()); return d != null ? d[1] : "ordinario"; }
 
     // ════════════════════════════════════════════════════════════════════
     //  Gestión de clientes
     // ════════════════════════════════════════════════════════════════════
 
-    /**
-     * Registra un nuevo cliente en el sistema.
-     * Incrementa conexiones y actuales, guarda el PrintWriter
-     * y suscribe al cliente al canal "general" automáticamente.
-     *
-     * @param nombre Nick del usuario
-     * @param out    Canal de escritura hacia ese cliente
-     */
     public synchronized void addCliente(String nombre, PrintWriter out) {
         clientes.put(nombre, out);
-        conexiones++;   // total histórico (nunca baja)
-        actuales++;     // activos ahora mismo
-        // Todo usuario nuevo entra al canal general
+        conexiones++;
+        actuales++;
         canales.get("general").add(nombre);
+        rolesConectados.put(nombre, getRolFichero(nombre));
     }
 
-    /**
-     * Elimina un cliente del sistema y de todos sus canales.
-     * Decrementa actuales (nunca por debajo de 0).
-     *
-     * @param nombre Nick del usuario a eliminar
-     */
     public synchronized void removeCliente(String nombre) {
         clientes.remove(nombre);
+        rolesConectados.remove(nombre);
         actuales = Math.max(0, actuales - 1);
-        // Eliminar de todos los canales en los que participaba
-        for (Set<String> miembros : canales.values()) {
-            miembros.remove(nombre);
-        }
+        for (Set<String> m : canales.values()) m.remove(nombre);
+        // Si tenía delegación activa, limpiarla
+        delegacionesActivas.remove(nombre);
     }
 
-    /**
-     * Comprueba si ya existe un usuario con ese nick.
-     * Usado para evitar nicknames duplicados.
-     *
-     * @param nombre Nick a comprobar
-     * @return true si el nick ya está en uso
-     */
-    public synchronized boolean nombreEnUso(String nombre) {
-        return clientes.containsKey(nombre);
-    }
+    public synchronized boolean nombreEnUso(String nombre) { return clientes.containsKey(nombre); }
+    public synchronized String  getRol(String nick)        { return rolesConectados.getOrDefault(nick, "ordinario"); }
+    public synchronized boolean esModerador(String nick)   { return "moderador".equals(rolesConectados.get(nick)); }
+
+    /** Devuelve la clave AES de sesión en Base64 para enviar al cliente */
+    public synchronized String getClaveAESBase64() { return cifrado.claveEnBase64(); }
 
     // ════════════════════════════════════════════════════════════════════
     //  Gestión de canales
     // ════════════════════════════════════════════════════════════════════
 
-    /**
-     * Crea un canal nuevo si no existía.
-     * Notifica a todos los clientes con NEW_CHANNEL.
-     *
-     * @param nombreCanal Nombre del canal (sin #)
-     * @param creador     Nick del usuario que lo crea
-     * @return true si se creó, false si ya existía
-     */
     public synchronized boolean crearCanal(String nombreCanal, String creador) {
         if (canales.containsKey(nombreCanal)) return false;
         canales.put(nombreCanal, new LinkedHashSet<>());
         historialCanales.put(nombreCanal, new ArrayList<>());
+        baneadosPorCanal.put(nombreCanal, new HashSet<>());
+        pizarraPorCanal.put(nombreCanal, new ArrayList<>());
         broadcast("NEW_CHANNEL:" + nombreCanal + ":0");
         return true;
     }
 
-    /**
-     * Suscribe a un usuario a un canal.
-     * Si el canal no existe, lo crea primero.
-     * Envía el historial reciente (últimos 50 mensajes) al usuario.
-     *
-     * @param nombreCanal Canal al que unirse
-     * @param usuario     Nick del usuario
-     */
     public synchronized void unirseACanal(String nombreCanal, String usuario) {
+        Set<String> baneados = baneadosPorCanal.get(nombreCanal);
+        if (baneados != null && baneados.contains(usuario)) {
+            enviar(usuario, "SYSTEM:Estás baneado del canal '" + nombreCanal + "'.");
+            return;
+        }
+        if (canalesSuspendidos.containsKey(nombreCanal)) {
+            enviar(usuario, "SYSTEM:El canal '" + nombreCanal + "' está suspendido.");
+            return;
+        }
         if (!canales.containsKey(nombreCanal)) {
             canales.put(nombreCanal, new LinkedHashSet<>());
             historialCanales.put(nombreCanal, new ArrayList<>());
+            baneadosPorCanal.put(nombreCanal, new HashSet<>());
+            pizarraPorCanal.put(nombreCanal, new ArrayList<>());
             broadcast("NEW_CHANNEL:" + nombreCanal + ":0");
         }
-
         canales.get(nombreCanal).add(usuario);
 
-        // Enviar historial reciente al usuario recién unido
-        PrintWriter pw = clientes.get(usuario);
-        if (pw != null) {
-            List<String> hist = historialCanales.get(nombreCanal);
-            int inicio = Math.max(0, hist.size() - 50);
-            for (int i = inicio; i < hist.size(); i++) {
-                pw.println(hist.get(i));
-            }
-        }
+        // Reenviar historial (últimos 50 mensajes)
+        List<String> hist = historialCanales.get(nombreCanal);
+        int inicio = Math.max(0, hist.size() - 50);
+        for (int i = inicio; i < hist.size(); i++) enviar(usuario, hist.get(i));
 
-        int numMiembros = canales.get(nombreCanal).size();
-        broadcastCanal(nombreCanal,
-                "CHANNEL_JOIN:" + nombreCanal + ":" + usuario + ":" + numMiembros);
-        broadcast("CHANNEL_STATS:" + nombreCanal + ":" + numMiembros);
+        // Enviar pizarra actual del canal
+        for (String entrada : pizarraPorCanal.getOrDefault(nombreCanal, List.of()))
+            enviar(usuario, "PIZARRA_ENTRY:" + nombreCanal + ":" + entrada);
+
+        int n = canales.get(nombreCanal).size();
+        broadcastCanal(nombreCanal, "CHANNEL_JOIN:" + nombreCanal + ":" + usuario + ":" + n);
+        broadcast("CHANNEL_STATS:" + nombreCanal + ":" + n);
     }
 
-    /**
-     * Desuscribe a un usuario de un canal.
-     * No se puede salir del canal "general".
-     *
-     * @param nombreCanal Canal del que salir
-     * @param usuario     Nick del usuario
-     */
     public synchronized void salirDeCanal(String nombreCanal, String usuario) {
         Set<String> m = canales.get(nombreCanal);
         if (m == null) return;
         m.remove(usuario);
-        int numMiembros = m.size();
-        broadcastCanal(nombreCanal,
-                "CHANNEL_LEAVE:" + nombreCanal + ":" + usuario + ":" + numMiembros);
-        broadcast("CHANNEL_STATS:" + nombreCanal + ":" + numMiembros);
+        int n = m.size();
+        broadcastCanal(nombreCanal, "CHANNEL_LEAVE:" + nombreCanal + ":" + usuario + ":" + n);
+        broadcast("CHANNEL_STATS:" + nombreCanal + ":" + n);
     }
 
-    /**
-     * Devuelve la lista de nombres de todos los canales existentes.
-     */
-    public synchronized List<String> getCanales() {
-        return new ArrayList<>(canales.keySet());
-    }
+    public synchronized List<String> getCanales() { return new ArrayList<>(canales.keySet()); }
 
-    /**
-     * Devuelve una cadena con los canales y su número de miembros.
-     * Formato: "canal:n,canal:n,..."
-     * Usada al enviar el estado inicial a un cliente nuevo.
-     */
     public synchronized String getCanalesConStats() {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, Set<String>> e : canales.entrySet()) {
@@ -299,111 +268,345 @@ public class InfoHilos {
         return sb.toString();
     }
 
-    /**
-     * Devuelve los nicks de los miembros de un canal, separados por coma.
-     *
-     * @param nombreCanal Canal a consultar
-     * @return CSV de nicks, o cadena vacía si el canal no existe
-     */
-    public synchronized String getMiembrosCanal(String nombreCanal) {
-        Set<String> m = canales.get(nombreCanal);
-        return m == null ? "" : String.join(",", m);
+    public synchronized String  getMiembrosCanal(String c)          { Set<String> m = canales.get(c); return m == null ? "" : String.join(",", m); }
+    public synchronized boolean esMiembroDeCanal(String c, String u) { Set<String> m = canales.get(c); return m != null && m.contains(u); }
+    public synchronized boolean canalSuspendido(String c)            { return canalesSuspendidos.containsKey(c); }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  Moderación: ban y suspensión
+    // ════════════════════════════════════════════════════════════════════
+
+    public synchronized boolean banearUsuario(String canal, String mod, String objetivo) {
+        if (!esModerador(mod)) return false;
+        if (esModerador(objetivo)) { enviar(mod, "SYSTEM:No puedes banear a otro moderador."); return false; }
+        baneadosPorCanal.computeIfAbsent(canal, k -> new HashSet<>()).add(objetivo);
+        Set<String> miembros = canales.get(canal);
+        if (miembros != null && miembros.contains(objetivo)) {
+            miembros.remove(objetivo);
+            enviar(objetivo, "BANNED:" + canal + ":" + mod);
+            int n = miembros.size();
+            broadcastCanal(canal, "CHANNEL_LEAVE:" + canal + ":" + objetivo + ":" + n);
+            broadcast("CHANNEL_STATS:" + canal + ":" + n);
+        }
+        broadcastCanal(canal, "SYSTEM:" + mod + " ha baneado a " + objetivo + " de #" + canal);
+        return true;
     }
 
-    /**
-     * Comprueba si un usuario pertenece a un canal concreto.
-     *
-     * @param nombreCanal Canal a consultar
-     * @param usuario     Nick a buscar
-     * @return true si el usuario está suscrito a ese canal
-     */
-    public synchronized boolean esMiembroDeCanal(String nombreCanal, String usuario) {
-        Set<String> m = canales.get(nombreCanal);
-        return m != null && m.contains(usuario);
+    public synchronized boolean suspenderCanal(String canal, String mod) {
+        if (!esModerador(mod)) return false;
+        if (canal.equals("general")) { enviar(mod, "SYSTEM:No se puede suspender el canal general."); return false; }
+        canalesSuspendidos.put(canal, mod);
+        broadcastCanal(canal, "CHANNEL_SUSPENDED:" + canal + ":" + mod);
+        broadcast("SYSTEM:El canal #" + canal + " ha sido suspendido por " + mod);
+        return true;
+    }
+
+    public synchronized boolean reactivarCanal(String canal, String mod) {
+        if (!esModerador(mod)) return false;
+        canalesSuspendidos.remove(canal);
+        broadcastCanal(canal, "CHANNEL_RESUMED:" + canal + ":" + mod);
+        broadcast("SYSTEM:El canal #" + canal + " ha sido reactivado por " + mod);
+        return true;
     }
 
     // ════════════════════════════════════════════════════════════════════
-    //  Mensajería
+    //  [A6] Pizarra común de canal
     // ════════════════════════════════════════════════════════════════════
 
     /**
-     * Envía un mensaje a TODOS los clientes conectados.
-     * Usado para notificaciones globales (JOIN, LEAVE, NEW_CHANNEL, etc.).
+     * Añade un archivo a la pizarra de un canal.
+     * Cualquier miembro del canal puede subir archivos.
+     * Formato de entrada almacenada: "<id>|<nick>|<nombreArchivo>|<base64datos>"
      *
-     * @param mensaje Cadena con el protocolo ya formateado
+     * @param canal       Canal destino
+     * @param nick        Nick del usuario que sube el archivo
+     * @param nombreArch  Nombre original del archivo
+     * @param base64datos Contenido del archivo cifrado con AES y codificado en Base64
+     * @return El ID asignado al archivo, o null si el canal no existe o está suspendido
      */
-    public synchronized void broadcast(String mensaje) {
-        for (PrintWriter pw : clientes.values()) {
-            pw.println(mensaje);
-        }
+    public synchronized String subirAPizarra(String canal, String nick,
+                                             String nombreArch, String base64datos) {
+        if (!canales.containsKey(canal))          return null;
+        if (canalesSuspendidos.containsKey(canal)) return null;
+        if (!esMiembroDeCanal(canal, nick))        return null;
+
+        String id = "PZ" + (++contadorPizarra);
+        String entrada = id + "|" + nick + "|" + nombreArch + "|" + base64datos;
+        pizarraPorCanal.computeIfAbsent(canal, k -> new ArrayList<>()).add(entrada);
+
+        // Notificar a todos los miembros del canal
+        broadcastCanal(canal, "PIZARRA_ENTRY:" + canal + ":" + entrada);
+        return id;
     }
 
     /**
-     * Envía un mensaje solo a los miembros de un canal concreto.
-     * Guarda el mensaje en el historial del canal (máx. 200 entradas).
+     * Elimina un archivo de la pizarra.
+     * Solo el moderador del canal puede eliminar archivos.
      *
-     * @param nombreCanal Canal destinatario
-     * @param mensaje     Mensaje formateado con el protocolo
+     * @param canal Canal donde está el archivo
+     * @param mod   Nick del moderador que solicita el borrado
+     * @param id    ID del archivo a eliminar (ej. "PZ3")
+     * @return true si se eliminó correctamente
      */
-    public synchronized void broadcastCanal(String nombreCanal, String mensaje) {
-        Set<String> miembros = canales.get(nombreCanal);
-        if (miembros == null) return;
-
-        // Guardar en historial (máx 200 mensajes por canal)
-        List<String> hist = historialCanales.get(nombreCanal);
-        if (hist != null) {
-            hist.add(mensaje);
-            if (hist.size() > 200) hist.remove(0);
+    public synchronized boolean eliminarDePizarra(String canal, String mod, String id) {
+        if (!esModerador(mod)) {
+            enviar(mod, "SYSTEM:Solo el moderador puede eliminar archivos de la pizarra.");
+            return false;
         }
+        List<String> pizarra = pizarraPorCanal.get(canal);
+        if (pizarra == null) return false;
 
-        for (String nick : miembros) {
-            PrintWriter pw = clientes.get(nick);
-            if (pw != null) pw.println(mensaje);
+        boolean eliminado = pizarra.removeIf(e -> e.startsWith(id + "|"));
+        if (eliminado) {
+            broadcastCanal(canal, "PIZARRA_DELETE:" + canal + ":" + id);
+            return true;
         }
+        enviar(mod, "SYSTEM:No se encontró el archivo con ID " + id + " en la pizarra.");
+        return false;
     }
 
-    /**
-     * Envía un mensaje privado de remitente a destino.
-     * Ambos reciben el mensaje (el remitente ve su propio envío).
-     * Formato enviado: PRIV:<remitente>:<destino>:<texto>
-     *
-     * @param destino   Nick del destinatario
-     * @param remitente Nick del que envía
-     * @param texto     Contenido del mensaje
-     * @return true si el destinatario existe y el mensaje se entregó
-     */
-    public synchronized boolean mensajePrivado(String destino,
-                                               String remitente,
-                                               String texto) {
-        PrintWriter pwD = clientes.get(destino);
-        PrintWriter pwR = clientes.get(remitente);
+    // ════════════════════════════════════════════════════════════════════
+    //  [A7] Delegación temporal de permisos de moderador
+    // ════════════════════════════════════════════════════════════════════
 
-        if (pwD == null) {
-            // Destinatario no encontrado → notificar al remitente
-            if (pwR != null) {
-                pwR.println("SYSTEM:El usuario '" + destino +
-                        "' no está conectado.");
-            }
+    /**
+     * Delega temporalmente los permisos de moderador a un usuario ordinario.
+     * Al expirar el tiempo T, el rol se revoca automáticamente mediante
+     * un ScheduledExecutorService (hilo daemon).
+     *
+     * @param mod      Nick del moderador que delega
+     * @param objetivo Nick del usuario ordinario que recibe los permisos
+     * @param minutos  Duración de la delegación en minutos
+     * @return true si la delegación se realizó correctamente
+     */
+    public synchronized boolean delegarPermisos(String mod, String objetivo, int minutos) {
+        if (!esModerador(mod)) {
+            enviar(mod, "SYSTEM:Solo un moderador puede delegar permisos.");
+            return false;
+        }
+        if (!clientes.containsKey(objetivo)) {
+            enviar(mod, "SYSTEM:El usuario '" + objetivo + "' no está conectado.");
+            return false;
+        }
+        if (esModerador(objetivo)) {
+            enviar(mod, "SYSTEM:" + objetivo + " ya es moderador.");
+            return false;
+        }
+        if (delegacionesActivas.containsKey(objetivo)) {
+            enviar(mod, "SYSTEM:" + objetivo + " ya tiene una delegación activa.");
             return false;
         }
 
-        String payload = "PRIV:" + remitente + ":" + destino + ":" + texto;
+        // Guardar rol original y elevar temporalmente
+        delegacionesActivas.put(objetivo, rolesConectados.getOrDefault(objetivo, "ordinario"));
+        rolesConectados.put(objetivo, "moderador");
+
+        // Notificar
+        enviar(objetivo, "SYSTEM:El moderador " + mod
+                + " te ha concedido permisos de moderador durante " + minutos + " minuto(s).");
+        broadcast("ROLE:" + objetivo + ":moderador");
+        broadcast("SYSTEM:" + mod + " ha delegado permisos de moderador a "
+                + objetivo + " durante " + minutos + " minuto(s).");
+
+        // Programar la revocación automática
+        planificador.schedule(() -> revocarDelegacion(objetivo, mod),
+                minutos, TimeUnit.MINUTES);
+
+        return true;
+    }
+
+    /**
+     * Revoca la delegación temporal de un usuario.
+     * Se llama automáticamente al expirar el tiempo, o manualmente con /revocar.
+     */
+    public synchronized void revocarDelegacion(String objetivo, String quien) {
+        if (!delegacionesActivas.containsKey(objetivo)) return;
+        String rolOriginal = delegacionesActivas.remove(objetivo);
+        rolesConectados.put(objetivo, rolOriginal);
+
+        enviar(objetivo, "SYSTEM:Tus permisos de moderador han expirado. Vuelves a ser " + rolOriginal + ".");
+        broadcast("ROLE:" + objetivo + ":" + rolOriginal);
+        broadcast("SYSTEM:Los permisos de moderador de " + objetivo + " han sido revocados.");
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  [A8] Mensajes privados cifrados con AES
+    // ════════════════════════════════════════════════════════════════════
+
+    /**
+     * Envía un mensaje privado cifrado entre dos usuarios.
+     * El texto viaja cifrado con AES-256 por el socket.
+     * Se registra en indiceMensajes para permitir el borrado (A9).
+     *
+     * @return true si el destinatario existe y se envió
+     */
+    public synchronized boolean mensajePrivado(String destino, String remitente, String texto) {
+        PrintWriter pwD = clientes.get(destino);
+        PrintWriter pwR = clientes.get(remitente);
+        if (pwD == null) {
+            if (pwR != null) pwR.println("SYSTEM:El usuario '" + destino + "' no está conectado.");
+            return false;
+        }
+
+        // Cifrar el texto con AES
+        String textoCifrado = cifrado.cifrar(texto);
+
+        // Generar ID de mensaje para permitir borrado (A9)
+        String msgId = "MSG" + (++contadorMsgId);
+
+        // Registrar en el índice: tipo|interlocutores|nick_emisor|textoCifrado
+        indiceMensajes.put(msgId, "dm|" + remitente + "-" + destino + "|" + remitente + "|" + textoCifrado);
+
+        // Protocolo: PRIV:<remitente>:<destino>:<msgId>:<textoCifrado>
+        String payload = "PRIV:" + remitente + ":" + destino + ":" + msgId + ":" + textoCifrado;
         pwD.println(payload);
-        if (pwR != null && !remitente.equals(destino)) {
-            pwR.println(payload);
+        if (pwR != null && !remitente.equals(destino)) pwR.println(payload);
+        return true;
+    }
+
+    /**
+     * Envía un archivo cifrado por DM.
+     * El contenido ya llega cifrado con AES desde el cliente (base64).
+     *
+     * @param destino      Nick del destinatario
+     * @param remitente    Nick del emisor
+     * @param nombreArch   Nombre del archivo
+     * @param base64cifrado Contenido cifrado en Base64
+     * @return ID del mensaje, o null si falla
+     */
+    public synchronized String archivoPrivado(String destino, String remitente,
+                                              String nombreArch, String base64cifrado) {
+        PrintWriter pwD = clientes.get(destino);
+        PrintWriter pwR = clientes.get(remitente);
+        if (pwD == null) {
+            if (pwR != null) pwR.println("SYSTEM:El usuario '" + destino + "' no está conectado.");
+            return null;
+        }
+
+        String msgId = "ARCH" + (++contadorMsgId);
+        indiceMensajes.put(msgId, "dm_arch|" + remitente + "-" + destino + "|" + remitente + "|" + nombreArch);
+
+        // PRIV_FILE:<remitente>:<destino>:<msgId>:<nombreArch>:<base64cifrado>
+        String payload = "PRIV_FILE:" + remitente + ":" + destino + ":"
+                + msgId + ":" + nombreArch + ":" + base64cifrado;
+        pwD.println(payload);
+        if (pwR != null) pwR.println(payload);
+        return msgId;
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  [A9] Borrar mensaje/archivo propio ya enviado
+    // ════════════════════════════════════════════════════════════════════
+
+    /**
+     * Borra un mensaje o archivo ya enviado si el solicitante es el emisor.
+     * Notifica a los afectados para que lo eliminen de su UI.
+     *
+     * @param msgId     ID del mensaje a borrar (ej. "MSG5" o "ARCH3")
+     * @param solicitante Nick del usuario que pide el borrado
+     * @return true si se borró correctamente
+     */
+    public synchronized boolean borrarMensaje(String msgId, String solicitante) {
+        String entrada = indiceMensajes.get(msgId);
+        if (entrada == null) {
+            enviar(solicitante, "SYSTEM:Mensaje no encontrado o ya fue borrado.");
+            return false;
+        }
+
+        // Formato: "tipo|contexto|emisor|contenido"
+        String[] partes = entrada.split("\\|", 4);
+        if (partes.length < 3) return false;
+
+        String tipo    = partes[0]; // "canal", "dm", "dm_arch"
+        String contexto = partes[1]; // canal o "remitente-destino"
+        String emisor  = partes[2]; // nick del que envió
+
+        if (!emisor.equals(solicitante)) {
+            enviar(solicitante, "SYSTEM:Solo puedes borrar tus propios mensajes.");
+            return false;
+        }
+
+        indiceMensajes.remove(msgId);
+
+        if (tipo.equals("canal")) {
+            // Borrar del historial del canal
+            List<String> hist = historialCanales.get(contexto);
+            if (hist != null) hist.removeIf(m -> m.contains(msgId));
+            // Notificar a todos los miembros del canal
+            broadcastCanal(contexto, "DELETE_MSG:" + msgId);
+
+        } else {
+            // DM: notificar a remitente y destinatario
+            String[] partesDM = contexto.split("-", 2);
+            if (partesDM.length == 2) {
+                enviar(partesDM[0], "DELETE_MSG:" + msgId);
+                enviar(partesDM[1], "DELETE_MSG:" + msgId);
+            }
         }
         return true;
     }
 
     // ════════════════════════════════════════════════════════════════════
-    //  Consultas de estado
+    //  Mensajería de canal (con registro de msgId para A9)
     // ════════════════════════════════════════════════════════════════════
 
     /**
-     * Devuelve los nicks de todos los usuarios conectados, separados por coma.
-     * Se envía al cliente al conectarse para mostrar quién está en línea.
+     * Envía un mensaje a un canal y lo registra en indiceMensajes.
+     * Versión mejorada de broadcastCanal que asigna ID al mensaje.
+     *
+     * @return ID del mensaje asignado
      */
-    public synchronized String getUsuarios() {
-        return String.join(",", clientes.keySet());
+    public synchronized String mensajeCanal(String canal, String nick, String texto) {
+        if (!esMiembroDeCanal(canal, nick)) return null;
+        if (canalSuspendido(canal)) {
+            enviar(nick, "SYSTEM:El canal '" + canal + "' está suspendido.");
+            return null;
+        }
+
+        String msgId = "MSG" + (++contadorMsgId);
+        indiceMensajes.put(msgId, "canal|" + canal + "|" + nick + "|" + texto);
+
+        // MSG:<canal>:<nick>:<msgId>:<texto>
+        String payload = "MSG:" + canal + ":" + nick + ":" + msgId + ":" + texto;
+
+        List<String> hist = historialCanales.get(canal);
+        if (hist != null) {
+            hist.add(payload);
+            if (hist.size() > 200) hist.remove(0);
+        }
+
+        Set<String> miembros = canales.get(canal);
+        if (miembros != null)
+            for (String m : miembros) enviar(m, payload);
+
+        return msgId;
     }
+
+    // ════════════════════════════════════════════════════════════════════
+    //  Mensajería básica (broadcast)
+    // ════════════════════════════════════════════════════════════════════
+
+    public synchronized void broadcast(String mensaje) {
+        for (PrintWriter pw : clientes.values()) pw.println(mensaje);
+    }
+
+    public synchronized void broadcastCanal(String canal, String mensaje) {
+        Set<String> miembros = canales.get(canal);
+        if (miembros == null) return;
+        List<String> hist = historialCanales.get(canal);
+        if (hist != null) { hist.add(mensaje); if (hist.size() > 200) hist.remove(0); }
+        for (String nick : miembros) enviar(nick, mensaje);
+    }
+
+    /** Envía un mensaje a un único usuario */
+    public synchronized void enviar(String nick, String mensaje) {
+        PrintWriter pw = clientes.get(nick);
+        if (pw != null) pw.println(mensaje);
+    }
+
+    public synchronized boolean mensajePrivadoSimple(String destino, String remitente, String texto) {
+        return mensajePrivado(destino, remitente, texto);
+    }
+
+    public synchronized String getUsuarios() { return String.join(",", clientes.keySet()); }
 }

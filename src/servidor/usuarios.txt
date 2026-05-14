@@ -1,0 +1,13 @@
+# ChatUp — Fichero de usuarios
+# Formato: nick:hashSHA256:rol
+# Generado automáticamente — NO editar manualmente
+# Roles: moderador | ordinario
+
+rocio:2131c65bf715f3f1af43a56f798b5c2722b69aa25b0471a86b8b71501e458d47:moderador
+paco:4912af0dc0e1469541be52ded498a9cd5e38a8ecf318a467ea01fa8381ce2a5d:moderador
+kiko:6cfc66d2db816e38286c1264e20815d5429b1fdf9127ffbd7d2b87ba84958ba7:moderador
+marcos:d52d73c7f98eaf8689eb9203765ff63c991ae2948d84ca348ab5d986ebeb6ff6:ordinario
+david:0f14089313b20c1723ec1d660b0aaa4f473cf5b321cd370f2d48b7bcf9a7b234:ordinario
+lucia:5e96a6cf706c46feaeda94715b59ffa61c09f2d46c122ce7456f385de6c51a06:ordinario
+
+
